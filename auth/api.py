@@ -30,9 +30,12 @@ Hard specs implemented here (per PR brief §3):
 from __future__ import annotations
 
 import datetime
+import hmac
 import json
 import logging
 import math
+import os
+import sqlite3
 import uuid
 from typing import Any, Optional
 
@@ -3660,6 +3663,106 @@ async def handle_voice_config(request: web.Request) -> web.Response:
     )
 
 
+#: Machine auth for the ops probe: header + env var, never a query parameter
+#: (a token in the query string would land in reverse-proxy access logs).
+_OPS_PROBE_TOKEN_HEADER = "X-Ops-Probe-Token"
+_OPS_PROBE_TOKEN_ENV = "DREAMER_OPS_PROBE_TOKEN"
+def _voice_month_cap_seconds() -> int:
+    """Effective monthly brake, resolved exactly as the brake itself resolves it.
+
+    Must not read ``config/voice_stt.yaml`` directly: the brake in
+    ``voice_quota.month_stopped()`` compares the meter against
+    ``voice_quota.limits()["monthly_global_seconds"]``, where the
+    ``VOICE_MONTHLY_GLOBAL_SECONDS`` env override wins over the YAML value.
+    Reporting the raw YAML value here would overstate the cap wherever the env
+    override is tighter (e.g. prod YAML 180000 vs env 18000), so usage would look
+    ten times smaller than the real brake and the alert would never fire.
+    """
+    return voice_quota.limits()["monthly_global_seconds"]
+
+
+def _ops_probe_authorized(request: web.Request) -> bool:
+    """Constant-time header comparison; unset env means "no such endpoint"."""
+    expected = os.environ.get(_OPS_PROBE_TOKEN_ENV) or ""
+    if not expected:
+        return False
+    supplied = request.headers.get(_OPS_PROBE_TOKEN_HEADER) or ""
+    return hmac.compare_digest(supplied.encode("utf-8"), expected.encode("utf-8"))
+
+
+async def handle_voice_month_probe(request: web.Request) -> web.Response:
+    """GET /api/ops/voice-month — read-only monthly voice meter for ops probes.
+
+    Auth: ``X-Ops-Probe-Token`` header matched constant-time against the
+    ``DREAMER_OPS_PROBE_TOKEN`` env var. When that env var is unset the route
+    answers 404 so the endpoint does not advertise itself (fail-closed); a token
+    supplied in the query string is refused outright.
+
+    Strictly read-only: a direct SELECT against ``voice_month_meter`` — never
+    ``voice_quota.month_meter()``, whose ``db.ensure_schema()`` runs DDL — and
+    nothing is written. The body carries aggregates only: no student_id, no
+    provider, no per-day rows, no transcript.
+    """
+    if not os.environ.get(_OPS_PROBE_TOKEN_ENV):
+        return web.json_response({"error": "not_found"}, status=404)
+
+    for name in request.query:
+        if "token" in name.lower():
+            return web.json_response(
+                {"error": "token_in_query_not_accepted"}, status=400
+            )
+
+    if not _ops_probe_authorized(request):
+        return web.json_response({"error": "unauthorized"}, status=401)
+
+    month = voice_quota.month_key()
+    cap_seconds = _voice_month_cap_seconds()
+
+    used_seconds = 0
+    stopped_at = None
+    alerted_at = None
+    conn = db.connect()
+    try:
+        try:
+            row = conn.execute(
+                "SELECT month, seconds, stopped_at, alerted_at, updated_at "
+                "FROM voice_month_meter WHERE month = ?",
+                (month,),
+            ).fetchone()
+        except sqlite3.OperationalError:
+            # Table absent == nothing metered this month; report zero, not 404.
+            row = None
+    finally:
+        conn.close()
+
+    if row is not None:
+        used_seconds = int(row["seconds"] or 0)
+        stopped_at = row["stopped_at"]
+        alerted_at = row["alerted_at"]
+
+    used_percent = round(used_seconds * 100.0 / cap_seconds, 2)
+    remaining_percent = round(max(0.0, 100.0 - used_percent), 2)
+    as_of = (
+        datetime.datetime.now(datetime.timezone.utc)
+        .isoformat()
+        .replace("+00:00", "Z")
+    )
+
+    return web.json_response(
+        {
+            "month": month,
+            "used_seconds": used_seconds,
+            "cap_seconds": cap_seconds,
+            "used_percent": used_percent,
+            "remaining_percent": remaining_percent,
+            "stopped_at": stopped_at,
+            "alerted_at": alerted_at,
+            "as_of": as_of,
+        },
+        headers={"Cache-Control": "no-store"},
+    )
+
+
 async def handle_voice_transcribe(request: web.Request) -> web.Response:
     """POST /api/voice/transcribe — one clip in, text out, meters moved.
 
@@ -3866,6 +3969,9 @@ def build_app() -> web.Application:
     # mic button never renders until VOICE_P1P3_ENABLED / the YAML flag flips).
     app.router.add_get("/api/voice/config", handle_voice_config)
     app.router.add_post("/api/voice/transcribe", handle_voice_transcribe)
+    # Ops probe — read-only monthly voice meter for dreamer-external-health.
+    # Machine auth (X-Ops-Probe-Token vs DREAMER_OPS_PROBE_TOKEN); 404 when unset.
+    app.router.add_get("/api/ops/voice-month", handle_voice_month_probe)
     # Bridge-3b — parent 8-week course map (same acting-parent gate, one child
     # per parent; the family-facing reading of the same state machine).
     app.router.add_get("/api/parent/curriculum", handle_parent_curriculum)

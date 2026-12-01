@@ -42,7 +42,12 @@ _TRUE = {"1", "true", "yes", "on"}
 _DEFAULTS = {
     "max_segment_seconds": 60,
     "daily_student_seconds": 900,
-    "monthly_global_seconds": 180000,
+    #: Last-resort fallback, used only when the YAML value is missing or
+    #: invalid. Pinned to the Azure Speech F0 monthly allowance (5 h), not the
+    #: old S0-era 180000 s: this is the loosest value a misconfigured deploy can
+    #: still get, and a cap that is too low fails safe (voice stops early, no
+    #: charge) whereas one that is too high bills on S0.
+    "monthly_global_seconds": 18000,
     "max_upload_bytes": 2097152,
 }
 

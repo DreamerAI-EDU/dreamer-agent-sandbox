@@ -41,9 +41,14 @@ limits:
   max_segment_seconds: 60          # env VOICE_MAX_SEGMENT_SECONDS
   daily_student_seconds: 900       # 15 min / student / day — env VOICE_DAILY_STUDENT_SECONDS
   # Global monthly minute meter: voice auto-stops when it is reached.
-  # Default = monthly budget $50 ÷ S0 $1.00/audio-hour = 50 h = 3000 min.
+  # 5 h = 18000 s = the Azure Speech F0 free-tier monthly allowance, and the
+  # value the prod env VOICE_MONTHLY_GLOBAL_SECONDS must carry.
+  # Was 180000 (50 h = $50/month on S0): that made the file default 10x looser
+  # than production, so losing the env var in a redeploy would silently raise
+  # the brake to 50 h — harmless on F0 (Azure throttles, no charge) but a real
+  # bill on S0. Keep this equal to the env value.
   # env VOICE_MONTHLY_GLOBAL_SECONDS
-  monthly_global_seconds: 180000
+  monthly_global_seconds: 18000
   max_upload_bytes: 2097152        # a 60 s compressed clip is far below this
 
 alerts:

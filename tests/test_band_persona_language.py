@@ -63,3 +63,30 @@ def test_band_persona_never_says_when_earlier_work_happened(band):
     text = (PERSONAS_DIR / band / "PERSONA.md").read_text(encoding="utf-8")
     assert "Never say they learned, studied or should remember something" in text
     assert "no \"last week\", \"yesterday\" or \"before\"" in text
+
+
+VAGUE_REQUEST_FORBIDDEN = (
+    "≤20 字, in Hong Kong Cantonese]",
+    "頭先嗰個部分",
+)
+
+VAGUE_REQUEST_REQUIRED = (
+    "reply in English with one short question",
+    "ask in English which step is stuck",
+)
+
+
+@pytest.mark.parametrize("band", BANDS)
+def test_band_persona_vague_request_has_no_cantonese_only_shape(band):
+    text = (PERSONAS_DIR / band / "PERSONA.md").read_text(encoding="utf-8")
+
+    for phrase in VAGUE_REQUEST_FORBIDDEN:
+        assert phrase not in text, f"{band}: still contains {phrase!r}"
+
+
+@pytest.mark.parametrize("band", BANDS)
+def test_band_persona_vague_request_clarifies_in_english_first(band):
+    text = (PERSONAS_DIR / band / "PERSONA.md").read_text(encoding="utf-8")
+
+    for phrase in VAGUE_REQUEST_REQUIRED:
+        assert phrase in text, f"{band}: missing {phrase!r}"

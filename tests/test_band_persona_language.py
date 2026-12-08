@@ -1,12 +1,14 @@
-"""GO-3: band personas — English-by-default Language block, no false recall.
+"""Band personas v2.1 — interface-aware language, homework chat only, plain-text maths.
 
-Pins the two halves of the tutor fix on the three band personas:
+Pins the v2.1 persona text on the three band personas:
 
-* the ``Language`` block replies in English by default and adds at most one
-  Traditional Chinese support line, instead of defaulting to Hong Kong
-  Cantonese for every message that carries no explicit language request;
-* a new ``Earlier lessons`` section states that the tutor has no lesson
-  records, so it never claims the student learned or studied something before.
+* the ``Language`` block is interface-aware: English when the platform
+  instructions are in English, Chinese when they are in Chinese, with exactly
+  one Traditional Chinese support line for a Chinese message in an English
+  interface;
+* the ``Earlier lessons`` section keeps the tutor a general homework helper
+  that never recaps, lists or continues course tasks;
+* the ``Maths writing`` section forbids LaTeX and backslash commands.
 
 The old fallback wording is pinned as *absent*, so a revert cannot land silently.
 """
@@ -22,14 +24,21 @@ PERSONAS_DIR = REPO_ROOT / "deeptutor" / "personas"
 BANDS = ("dibi-p1-p3", "dibi-p4-p6", "dibi-s1-s3")
 
 REQUIRED_PHRASES = (
-    "Reply in English by default",
-    "one short support line in Traditional Chinese",
-    "You have no lesson records",
+    "Default language: English",
+    "exactly one short support line in Traditional Chinese",
+    "Interface signal",
+    "In this chat you are the general homework helper",
+    "My AI Course",
+    "Tasks or lessons you listed earlier are not work the student did",
+    "Never recap, list or continue course tasks",
+    "Never use LaTeX",
+    "In a Chinese interface",
 )
 
 FORBIDDEN_PHRASES = (
     "counts as zh-hk",
     "Do not mirror the input script",
+    "You have no lesson records",
 )
 
 
@@ -53,15 +62,25 @@ def test_band_persona_earlier_lessons_sits_right_after_language(band):
 
     assert "Language" in lines, f"{band}: no Language heading"
     lang = lines.index("Language")
-    assert lines[lang + 1].startswith("- Reply in English by default")
+    assert lines[lang + 1].startswith("- Default language: English")
     assert "Earlier lessons" in lines, f"{band}: no Earlier lessons heading"
     assert lines.index("Earlier lessons") > lang
 
 
 @pytest.mark.parametrize("band", BANDS)
+def test_band_persona_section_order_is_language_then_earlier_lessons_then_maths(band):
+    lines = (PERSONAS_DIR / band / "PERSONA.md").read_text(encoding="utf-8").replace("\r\n", "\n").split("\n")
+
+    for heading in ("Language", "Earlier lessons", "Maths writing"):
+        assert heading in lines, f"{band}: no {heading} heading"
+
+    assert lines.index("Language") < lines.index("Earlier lessons") < lines.index("Maths writing")
+
+
+@pytest.mark.parametrize("band", BANDS)
 def test_band_persona_never_says_when_earlier_work_happened(band):
     text = (PERSONAS_DIR / band / "PERSONA.md").read_text(encoding="utf-8")
-    assert "Never say they learned, studied or should remember something" in text
+    assert "Never say they learned, studied or completed something" in text
     assert "no \"last week\", \"yesterday\" or \"before\"" in text
 
 

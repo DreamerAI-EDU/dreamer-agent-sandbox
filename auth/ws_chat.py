@@ -265,6 +265,48 @@ _HOMEWORK_IDLE_ROTATE_HOURS = 12.0
 #: GO-22 §3.9 — hard cap on the `turn_end` audit detail JSON.
 _TURN_DETAIL_MAX = 200
 
+#: GO-22 §3.8 — the last scope of a *student*, not of a connection. Resume /
+#: replay / subscribe frames carry no mode of their own, and a refresh opens a
+#: brand-new socket: a per-connection copy sent a refreshed page back to the
+#: homework chat while the child was answering a course question. Keyed by the
+#: server-internal student id (red-line 8: never logged, never audited, never
+#: put on a frame), valued `(scope, deadline)` in `time.monotonic()` seconds.
+#: Only frames that are *not* turn frames ever read it — a new turn is decided
+#: by its own flag and never by what the previous turn left behind.
+_STICKY_SCOPE: dict = {}
+#: Ten minutes: long enough for a reload, short enough that a child who left the
+#: course chat and came back later to homework is not held to a stale week.
+_STICKY_SCOPE_TTL_SECONDS = 600.0
+#: Bounded like the other process-lifetime caches (dedup / replay tail): this
+#: dict is keyed by student, so it must never grow without a ceiling.
+_STICKY_SCOPE_MAX = 4096
+
+
+def _sticky_scope_set(student_id: str, scope: str) -> None:
+    """Remember *scope* for *student_id* for `_STICKY_SCOPE_TTL_SECONDS`."""
+    if not student_id or not scope:
+        return
+    if len(_STICKY_SCOPE) >= _STICKY_SCOPE_MAX:
+        now = time.monotonic()
+        for key, (_scope, deadline) in list(_STICKY_SCOPE.items()):
+            if deadline <= now:
+                _STICKY_SCOPE.pop(key, None)
+        if len(_STICKY_SCOPE) >= _STICKY_SCOPE_MAX:
+            _STICKY_SCOPE.clear()
+    _STICKY_SCOPE[student_id] = (scope, time.monotonic() + _STICKY_SCOPE_TTL_SECONDS)
+
+
+def _sticky_scope_get(student_id: str) -> Optional[str]:
+    """The unexpired sticky scope for *student_id*, or None (expired = dropped)."""
+    entry = _STICKY_SCOPE.get(student_id)
+    if entry is None:
+        return None
+    scope, deadline = entry
+    if deadline <= time.monotonic():
+        _STICKY_SCOPE.pop(student_id, None)
+        return None
+    return scope
+
 
 def _curriculum_slug(band: Optional[str], week) -> Optional[str]:
     """Curriculum persona slug for one band+week, or None if it did not ship."""
@@ -732,15 +774,23 @@ def _frame_text(frame: dict) -> str:
     return ""
 
 
-def _greeting_reply(text: str, language: str) -> Optional[str]:
-    """Local kid-friendly reply when *text* is a bare greeting, else None."""
+def _greeting_reply(
+    text: str, language: str, *, reply_language: Optional[str] = None
+) -> Optional[str]:
+    """Local kid-friendly reply when *text* is a bare greeting, else None.
+
+    `language` decides what counts as a bare greeting, so a child who types
+    你好 is still recognised. `reply_language` decides which fixed reply goes
+    back: a curriculum frame is English-only, so it is answered in English
+    whatever language the frame carried (GO-22 Part A addendum).
+    """
     text = (text or "").strip()
     if not text:
         return None
     pattern = _GREETING_RE.get(_normalise_language(language))
     if pattern is None or not pattern.fullmatch(text):
         return None
-    return _GREETING_REPLIES.get(_normalise_language(language))
+    return _GREETING_REPLIES.get(_normalise_language(reply_language or language))
 
 
 def _parse_frame(raw) -> dict:
@@ -907,8 +957,9 @@ class _TurnInFlight:
         self.scope = scope or _SCOPE_HOMEWORK
         self.persona = persona
         self.rotated = bool(rotated)
-        #: language the child's frame actually carried, before any curriculum
-        #: rewrite — the greeting short-circuit answers in this one (amendment 5)
+        #: the forwarded language — the language this turn sends upstream, taken
+        #: from the child's frame rather than their profile; recorded on the
+        #: `turn_end` audit row.
         self.frame_language = self.language
         self.student_mask = student_mask or ""
         self.attempt = 0  # retries already spent on this turn
@@ -1059,10 +1110,9 @@ class _ChatRelay:
         # frames); every outward surface keeps using student_mask.
         self.student_id = student_id
         self.language = _normalise_language(language)
-        # GO-22 section 3.8: the scope of this connection's last turn, in
-        # memory only. Resume/replay frames carry no mode of their own and need
-        # it; a *new* turn never reads it (its own flag decides).
-        self._sticky_scope: Optional[str] = None
+        # GO-22 section 3.8: the sticky last scope lives at module level, keyed
+        # by student (`_sticky_scope_get` / `_sticky_scope_set`), so it survives
+        # the new socket a refresh opens. Nothing connection-scoped is kept here.
         self._upstream = None
         self._turn: Optional[_TurnInFlight] = None
         self._draining = False  # discarding the tail of an already-failed turn
@@ -1300,10 +1350,12 @@ class _ChatRelay:
         `curriculum:unresolved`, never homework (section 3.1 rule 3).
 
         Non-turn frames carry no mode of their own, so they inherit the scope
-        of this connection's last turn from memory only (section 3.8): sticky
-        state is never allowed to decide a *new* turn.
+        of the student's last turn from memory only (section 3.8): sticky
+        state is never allowed to decide a *new* turn, and it is kept per
+        student rather than per connection so a refresh — which dials a new
+        socket — still resumes the chat the child was actually in.
         """
-        fallback = self._sticky_scope or _SCOPE_HOMEWORK
+        fallback = _sticky_scope_get(self.student_id) or _SCOPE_HOMEWORK
         try:
             frame = json.loads(raw)
         except (TypeError, ValueError):
@@ -1323,7 +1375,7 @@ class _ChatRelay:
             scope = _SCOPE_HOMEWORK
 
         rotated = self._should_rotate(scope)
-        self._sticky_scope = scope
+        _sticky_scope_set(self.student_id, scope)
         return (scope, rotated)
 
     def _invalidate_mapping(self, reason: str, scope: Optional[str] = None) -> None:
@@ -1515,7 +1567,22 @@ class _ChatRelay:
                 if frame.get("language")
                 else self.language
             )
-            reply = _greeting_reply(_frame_text(frame), greeting_language)
+            # GO-22 Part A addendum: "My AI Course" is English-only, so a bare
+            # greeting in a frame carrying the exact curriculum flag is answered
+            # in English whatever language the frame (or the profile) carried.
+            # Homework keeps the frame-language rule above. The *match* still
+            # happens in the frame language, so a child who types 你好 in the
+            # course chat is greeted rather than forwarded.
+            greeting_reply_language = (
+                _CURRICULUM_FORCED_LANGUAGE
+                if frame.get(_CURRICULUM_MODE_FLAG) == _CURRICULUM_MODE_VALUE
+                else greeting_language
+            )
+            reply = _greeting_reply(
+                _frame_text(frame),
+                greeting_language,
+                reply_language=greeting_reply_language,
+            )
             if reply is not None:
                 if isinstance(mid, str) and mid:
                     # a greeting completes instantly: remember it as inactive
@@ -1532,7 +1599,7 @@ class _ChatRelay:
                     relay_audit.EVENT_GREETING_SHORT_CIRCUIT,
                     student_mask=self.student_mask,
                     detail=(
-                        f"lang={greeting_language}"
+                        f"lang={greeting_reply_language}"
                         f" mode={_mode_word(frame.get(_CURRICULUM_MODE_FLAG))}"
                     ),
                 )
@@ -1835,7 +1902,9 @@ class _ChatRelay:
                 # homework could file its session under a curriculum week.
                 # `rotate` makes the stale homework row go inside the same
                 # transaction that stores its replacement.
-                scope = turn.scope if turn is not None else self._sticky_scope
+                scope = turn.scope if turn is not None else _sticky_scope_get(
+                    self.student_id
+                )
                 self._save_mapping(
                     sid,
                     scope or _SCOPE_HOMEWORK,

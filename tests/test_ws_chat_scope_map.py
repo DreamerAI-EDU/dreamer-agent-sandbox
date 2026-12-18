@@ -659,3 +659,175 @@ async def test_a16_greeting_falls_back_to_profile_language_without_a_frame_langu
 
     forwarded = [json.loads(raw) for raw in relay.ws.str_frames]
     assert forwarded[0]["content"] == ws_chat_mod._GREETING_REPLIES["zh-cn"]
+
+# ---------------------------------------------------------------------------
+# GO-22 Part A addendum (review round 1) — two fixes, on top of 760b6fa
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "content,frame_language",
+    [
+        ("hello", "zh-hk"),
+        ("hello", "zh-cn"),
+        ("hello", "en"),
+        ("你好", "zh-cn"),
+        ("你好", "zh-hk"),
+        ("哈囉", "zh-hk"),
+    ],
+)
+async def test_a17_course_frame_greets_in_english_whatever_the_frame_language(
+    scope_db, content, frame_language
+):
+    """A bare greeting in a curriculum frame is answered in English.
+
+    The frame may carry any language (and the profile another one): "My AI
+    Course" is English-only, so the fixed reply is the English one. The greeting
+    is still *recognised* in the language the child typed, so 你好 in the course
+    chat is greeted rather than forwarded to the engine.
+    """
+    ws_chat_mod._STICKY_SCOPE.clear()
+    relay, _calls = _relay(language="zh-cn")
+
+    await relay._on_client_frame(
+        json.dumps(
+            {
+                "type": "message",
+                "content": content,
+                "message_id": f"m-a17-course-{frame_language}-{content}",
+                "language": frame_language,
+                "dibi_mode": "curriculum",
+            }
+        )
+    )
+
+    forwarded = [json.loads(raw) for raw in relay.ws.str_frames]
+    assert forwarded[0]["content"] == ws_chat_mod._GREETING_REPLIES["en"]
+    # a greeting still never opens a turn and never touches the map
+    assert relay._turn is None
+    assert _map_rows() == {}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "frame_language,reply_language",
+    [("zh-hk", "zh-hk"), ("zh-cn", "zh-cn"), ("en", "en")],
+)
+async def test_a17_homework_frame_keeps_the_frame_language(
+    scope_db, frame_language, reply_language
+):
+    """Homework is unchanged: the fixed greeting follows the frame language."""
+    ws_chat_mod._STICKY_SCOPE.clear()
+    relay, _calls = _relay(language="zh-hk")
+
+    await relay._on_client_frame(
+        json.dumps(
+            {
+                "type": "message",
+                "content": "hello",
+                "message_id": f"m-a17-home-{frame_language}",
+                "language": frame_language,
+            }
+        )
+    )
+
+    forwarded = [json.loads(raw) for raw in relay.ws.str_frames]
+    assert forwarded[0]["content"] == ws_chat_mod._GREETING_REPLIES[
+        reply_language
+    ]
+
+
+@pytest.mark.asyncio
+async def test_a17_a_refresh_resumes_the_course_scope(scope_db):
+    """The last scope is remembered per student, so a new socket resumes it."""
+    ws_chat_mod._STICKY_SCOPE.clear()
+    relay, _calls = _relay()
+    scope, _rotated = await _run_turn(
+        relay, _turn(dibi_mode="curriculum"), session=SESSION_WK03
+    )
+    assert scope == WK03
+
+    # a refresh dials a brand-new connection: nothing is carried over in memory
+    refreshed, _calls2 = _relay()
+    assert not hasattr(refreshed, "_sticky_scope")  # state is not per-socket
+    scope, rotated = refreshed._scope_for_frame(
+        json.dumps({"type": "subscribe_session", "session_id": SESSION_WK03})
+    )
+    assert scope == WK03
+    assert rotated is False
+
+
+@pytest.mark.asyncio
+async def test_a17_a_new_turn_never_reads_the_sticky_scope(scope_db):
+    """Sticky state serves non-turn frames only — a new turn uses its own flag."""
+    ws_chat_mod._STICKY_SCOPE.clear()
+    relay, _calls = _relay()
+    await _run_turn(
+        relay, _turn(dibi_mode="curriculum"), session=SESSION_WK03
+    )
+
+    refreshed, _calls2 = _relay()
+    scope, _rotated = await _run_turn(
+        refreshed, _turn(message_id="m-a17-home"), session=SESSION_HOME
+    )
+    assert scope == HOMEWORK
+
+
+@pytest.mark.asyncio
+async def test_a17_sticky_scope_expires_after_ten_minutes(scope_db):
+    """A stale week must not outlive the refresh window it exists for."""
+    ws_chat_mod._STICKY_SCOPE.clear()
+    relay, _calls = _relay()
+    await _run_turn(
+        relay, _turn(dibi_mode="curriculum"), session=SESSION_WK03
+    )
+    assert ws_chat_mod._sticky_scope_get(STUDENT_ID) == WK03
+
+    ws_chat_mod._STICKY_SCOPE[STUDENT_ID] = (
+        WK03,
+        ws_chat_mod.time.monotonic() - 1.0,
+    )
+    assert ws_chat_mod._sticky_scope_get(STUDENT_ID) is None
+    assert STUDENT_ID not in ws_chat_mod._STICKY_SCOPE
+
+    refreshed, _calls2 = _relay()
+    scope, _rotated = refreshed._scope_for_frame(
+        json.dumps({"type": "subscribe_session", "session_id": SESSION_WK03})
+    )
+    assert scope == HOMEWORK
+
+
+@pytest.mark.asyncio
+async def test_a17_no_active_course_is_cached_and_re_read_by_a_new_connection(
+    scope_db,
+):
+    """A failed route is cached for the connection; the next one sees the week.
+
+    While no course is active the router answers "no week" for every turn of
+    that connection on one badge read, and the holding scope is used. Once the
+    course goes active a *new* connection must pick the week up — the cache may
+    never outlive the connection that filled it.
+    """
+    ws_chat_mod._STICKY_SCOPE.clear()
+
+    idle, idle_calls = _relay(badge=lambda _n: _badge("none", None))
+    scope, _rotated = await _run_turn(
+        idle, _turn(dibi_mode="curriculum"), session=SESSION_HOLD
+    )
+    assert scope == UNRESOLVED
+    scope, _rotated = await _run_turn(
+        idle, _turn(message_id="m-a17-idle-2", dibi_mode="curriculum"),
+        session=SESSION_HOLD,
+    )
+    assert scope == UNRESOLVED
+    assert len(idle_calls) == 1  # one badge read, cached for the connection
+
+    active, active_calls = _relay(badge=lambda _n: _badge("active", 4))
+    scope, _rotated = await _run_turn(
+        active, _turn(message_id="m-a17-active", dibi_mode="curriculum"),
+        session=SESSION_WK04,
+    )
+    assert scope == WK04
+    assert len(active_calls) == 1
+    assert _map_rows()[WK04]["engine_session"] == SESSION_WK04

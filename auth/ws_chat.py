@@ -66,11 +66,13 @@ the relay:
   it replaced by the relay's mapping (or removed when no mapping exists), so
   a client can never pick another student's session (IDOR) nor forge its
   own. Structural fix, not validation.
-* session map — ``ws_chat_session_map`` (business table, student_id PK,
-  red-line 8 ruling 2026-09-15) remembers which engine session belongs to
-  which student across WS connections, page refreshes and API restarts. The
-  engine's ``session`` frame upserts it; a dead session (engine rejects it)
-  invalidates it and the next turn opens a fresh one (self-healing).
+* session map — ``student_chat_scope_map`` (business table, composite PK
+  ``(student_id, scope)``, red-line 8 ruling 2026-09-15) remembers which engine
+  session belongs to which *conversation* — ``homework`` and each curriculum
+  week are separate conversations. The engine's ``session`` frame upserts it;
+  a dead session (engine rejects it) invalidates only that scope and the next
+  turn opens a fresh one (self-healing). GO-22: the old one-session-per-student
+  table is no longer read or written (no backfill).
 * busy — an upstream refusal because the session already has an active turn
   (second tab) is non-retryable under its own code ``session_busy``, with
   markers deliberately disjoint from the rate-limit set so the 429 budget
@@ -90,6 +92,7 @@ connection opened, so the four residual ``running`` rows stay off limits
 from __future__ import annotations
 
 import asyncio
+import datetime
 import json
 import logging
 import os
@@ -246,6 +249,22 @@ _CURRICULUM_ROUTE_STATES = (
     curriculum_mod.STATE_COMPLETED,
 )
 
+#: GO-22 §3.1 — the only three shapes a chat scope may take. `homework` is the
+#: default (no flag, or any value that is not exactly `curriculum`).
+_SCOPE_HOMEWORK = "homework"
+#: `curriculum:wkNN` — the week is the server-side one (`resolved_week()`),
+#: never a client claim (HC-B).
+_SCOPE_CURRICULUM_PREFIX = "curriculum:wk"
+#: Holding scope: a curriculum turn whose week cannot be resolved gets *this*,
+#: never `homework` (§3.1 rule 3) — a failed course lookup must not be written
+#: into the homework conversation.
+_SCOPE_CURRICULUM_UNRESOLVED = "curriculum:unresolved"
+#: GO-22 §3.7 — a homework session untouched this long is rotated on the next
+#: turn (the incident's stale conversation was 55 days old).
+_HOMEWORK_IDLE_ROTATE_HOURS = 12.0
+#: GO-22 §3.9 — hard cap on the `turn_end` audit detail JSON.
+_TURN_DETAIL_MAX = 200
+
 
 def _curriculum_slug(band: Optional[str], week) -> Optional[str]:
     """Curriculum persona slug for one band+week, or None if it did not ship."""
@@ -336,12 +355,38 @@ class _PersonaRouter:
         self._student_id = student_id
         self._badge_fn = badge_fn or curriculum_mod.student_week_badge
         self._cached_slug: Optional[str] = None
+        # GO-22 section 3.2: the same single resolution also remembers the week
+        # and the state it saw, so the chat scope can never come from a second
+        # badge reading (no week-02 persona with a week-03 scope). `_resolved`
+        # is the "already looked" flag because a resolved-but-unroutable
+        # student legitimately caches None.
+        self._cached_week: Optional[int] = None
+        self._cached_state: Optional[str] = None
+        self._resolved = False
         #: mode/slug words of the frame just routed (turn_start audit, D9)
         self.last_route: Optional[dict] = None
 
     def reset_route(self) -> None:
         """One frame = one decision: forget the route of the previous frame."""
         self.last_route = None
+
+    def resolved_week(self) -> Optional[int]:
+        """The server-side week for this connection, resolving at most once.
+
+        GO-22 section 3.2: the persona router and the chat scope must read the
+        *same* badge result, so the scope asks this object rather than calling
+        `student_week_badge()` again. Reading may trigger the single cached
+        lookup (the scope is decided before the persona is injected); it never
+        performs a second one, so no caller can widen the badge call count or
+        see a fresher week than the persona was routed on.
+        """
+        self._resolve()
+        return self._cached_week
+
+    def resolved_state(self) -> Optional[str]:
+        """Badge state that came with `resolved_week()` (None = never resolved)."""
+        self._resolve()
+        return self._cached_state
 
     def slug_for(self, mode) -> Optional[str]:
         """The persona slug for one turn frame's `dibi_mode` value."""
@@ -355,8 +400,17 @@ class _PersonaRouter:
 
     def _week_slug(self) -> Optional[str]:
         """Curriculum slug for the student's current server-side week, or None."""
-        if self._cached_slug is not None:
-            return self._cached_slug
+        self._resolve()
+        return self._cached_slug
+
+    def _resolve(self) -> None:
+        """One badge lookup per connection, cached on success only.
+
+        GO-22 section 3.2: this is the single source of truth for both the
+        persona slug and the chat scope (week + state live on the same object).
+        """
+        if self._resolved:
+            return
         try:
             badge = self._badge_fn(self._student_id)
         except Exception:
@@ -364,11 +418,17 @@ class _PersonaRouter:
             # cached — one transient DB hiccup must not lock this connection
             # out of curriculum mode for its whole life.
             logger.warning("ws_chat curriculum badge lookup failed — band persona kept")
-            return None
+            return
+        self._resolved = True
+        if isinstance(badge, dict):
+            state = badge.get("state")
+            if isinstance(state, str):
+                self._cached_state = state
         slug = None
         if isinstance(badge, dict) and badge.get("state") in _CURRICULUM_ROUTE_STATES:
             week = badge.get("week_index")
             if isinstance(week, int) and not isinstance(week, bool):
+                self._cached_week = week
                 slug = _curriculum_slug(self.band, week)
         if slug is not None:
             self._cached_slug = slug  # §3.4: resolve once per session
@@ -759,6 +819,48 @@ def _error_code_of(frame: dict) -> Optional[str]:
     return token or None
 
 
+def _turn_end_detail(turn: "_TurnInFlight", reason: Optional[str]) -> str:
+    """Bounded JSON for the `turn_end` audit row (GO-22 section 3.9).
+
+    Answers, for one finished turn, the three questions the scope-mixing
+    incident could not answer afterwards: which scope it ran in, which persona
+    served it, which language went upstream, and whether it started on a
+    rotated session. `reason` (client_closed / relay_teardown /
+    superseded_by_new_turn, or a provider cause) rides along when present.
+
+    Red line 8: only enum words, a slug and a boolean — never an id, a name or
+    an address. The 200-character cap is hard and never raises, and it is
+    reached by dropping the optional free text (then clamping the slug) rather
+    than by slicing the encoded string, so the detail always stays parsable
+    JSON for whoever reads the audit row later.
+    """
+    payload = {
+        "scope": turn.scope,
+        "persona": turn.persona or "none",
+        "language": turn.frame_language,
+        "rotated": bool(turn.rotated),
+    }
+    try:
+        encoded = _dump_turn_detail(payload)
+        if len(encoded) > _TURN_DETAIL_MAX:
+            overflow = len(encoded) - _TURN_DETAIL_MAX
+            slug = turn.persona or ""
+            payload["persona"] = slug[: max(0, len(slug) - overflow)] or "none"
+            encoded = _dump_turn_detail(payload)
+        if reason and len(encoded) < _TURN_DETAIL_MAX:
+            payload["reason"] = reason
+            with_reason = _dump_turn_detail(payload)
+            if len(with_reason) <= _TURN_DETAIL_MAX:
+                encoded = with_reason
+        return encoded
+    except (TypeError, ValueError):
+        return "{}"
+
+
+def _dump_turn_detail(payload: dict) -> str:
+    return json.dumps(payload, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
+
+
 class _TurnInFlight:
     """Relay-side view of one turn (one relayed client frame that opens a turn).
 
@@ -781,11 +883,33 @@ class _TurnInFlight:
         "pending_tool_call_ids",
         "clarify_wait_started",
         "pending_ask_user",
+        # GO-22: the turn's own scope decision and what it did. Computed once
+        # when the frame arrives (section 3.5) and read again only by the
+        # turn_end audit row (section 3.9).
+        "scope",
+        "persona",
+        "rotated",
+        "frame_language",
     )
 
-    def __init__(self, raw_frame: str, language: str, student_mask: str) -> None:
+    def __init__(
+        self,
+        raw_frame: str,
+        language: str,
+        student_mask: str,
+        *,
+        scope: Optional[str] = None,
+        persona: Optional[str] = None,
+        rotated: bool = False,
+    ) -> None:
         self.raw_frame = raw_frame
         self.language = _normalise_language(language)
+        self.scope = scope or _SCOPE_HOMEWORK
+        self.persona = persona
+        self.rotated = bool(rotated)
+        #: language the child's frame actually carried, before any curriculum
+        #: rewrite — the greeting short-circuit answers in this one (amendment 5)
+        self.frame_language = self.language
         self.student_mask = student_mask or ""
         self.attempt = 0  # retries already spent on this turn
         self.content_emitted = False  # any visible frame forwarded?
@@ -935,6 +1059,10 @@ class _ChatRelay:
         # frames); every outward surface keeps using student_mask.
         self.student_id = student_id
         self.language = _normalise_language(language)
+        # GO-22 section 3.8: the scope of this connection's last turn, in
+        # memory only. Resume/replay frames carry no mode of their own and need
+        # it; a *new* turn never reads it (its own flag decides).
+        self._sticky_scope: Optional[str] = None
         self._upstream = None
         self._turn: Optional[_TurnInFlight] = None
         self._draining = False  # discarding the tail of an already-failed turn
@@ -1033,53 +1161,172 @@ class _ChatRelay:
 
     # -- client -> upstream -------------------------------------------------
 
-    # -- P4 session map (ws_chat_session_map) -------------------------------
-    # One engine session per student, owned by the relay. The map is what the
-    # blanket rewrite below trusts; the client never supplies a session id.
+    # -- P4 session map (student_chat_scope_map) ----------------------------
+    # One engine session per (student, scope), owned by the relay. Homework and
+    # every curriculum week are separate conversations, so the blanket rewrite
+    # below trusts the row for *this* frame's scope — the client still never
+    # supplies a session id. The legacy ws_chat_session_map is no longer read
+    # or written (GO-22 section 3.5; no backfill).
 
-    def _load_mapping(self) -> Optional[str]:
+    def _load_mapping(self, scope: str) -> Optional[str]:
         """Engine session for this student (None = none yet / stale dropped)."""
         conn = db.connect()
         try:
             row = conn.execute(
-                "SELECT engine_session FROM ws_chat_session_map "
-                "WHERE student_id = ?",
-                (self.student_id,),
+                "SELECT engine_session FROM student_chat_scope_map "
+                "WHERE student_id = ? AND scope = ?",
+                (self.student_id, scope),
             ).fetchone()
         finally:
             conn.close()
         return str(row["engine_session"]) if row is not None else None
 
-    def _save_mapping(self, engine_session: str) -> None:
-        """Record the engine-assigned session (atomic upsert, created kept).
+    def _save_mapping(
+        self, engine_session: str, scope: str, *, rotate: bool = False
+    ) -> None:
+        """Record the engine-assigned session for one scope (atomic upsert).
 
         SQLite serializes writers, so the rare two-tabs-open-a-fresh-session
         race cannot interleave: the last upsert wins and the earlier engine
         session becomes an orphan the map no longer references — harmless,
         the next turn already routes through this row (boss condition 1).
+
+        GO-22 section 3.5/3.7: the key is `(student_id, scope)`, so two scopes
+        never overwrite each other. `created_at` stays out of the DO UPDATE arm
+        — an ordinary re-save keeps the original stamp — and `rotate=True` is
+        the only path that replaces the row, deleting the stale one inside the
+        same transaction that inserts its successor.
         """
         now = db._now_iso()
         conn = db.connect()
         try:
+            if rotate:
+                conn.execute(
+                    "DELETE FROM student_chat_scope_map "
+                    "WHERE student_id = ? AND scope = ?",
+                    (self.student_id, scope),
+                )
             conn.execute(
-                """INSERT INTO ws_chat_session_map
-                   (student_id, engine_session, created_at, updated_at)
-                   VALUES (?, ?, ?, ?)
-                   ON CONFLICT(student_id) DO UPDATE SET
+                """INSERT INTO student_chat_scope_map
+                   (student_id, scope, engine_session, created_at, updated_at, last_turn_at)
+                   VALUES (?, ?, ?, ?, ?, ?)
+                   ON CONFLICT(student_id, scope) DO UPDATE SET
                        engine_session = excluded.engine_session,
-                       updated_at = excluded.updated_at""",
-                (self.student_id, engine_session, now, now),
+                       updated_at = excluded.updated_at,
+                       last_turn_at = excluded.last_turn_at""",
+                (self.student_id, scope, engine_session, now, now, now),
             )
             conn.commit()
         finally:
             conn.close()
         logger.info(
-            "ws_chat session map saved mask=%s session_len=%s",
+            "ws_chat scope map saved mask=%s scope=%s session_len=%s rotated=%s",
             self.student_mask,
+            scope,
             len(engine_session),
+            rotate,
         )
 
-    def _invalidate_mapping(self, reason: str) -> None:
+    def _scope_last_turn_at(self, scope: str) -> Optional[str]:
+        """The stored `last_turn_at` for this (student, scope), or None."""
+        conn = db.connect()
+        try:
+            row = conn.execute(
+                "SELECT last_turn_at FROM student_chat_scope_map "
+                "WHERE student_id = ? AND scope = ?",
+                (self.student_id, scope),
+            ).fetchone()
+        finally:
+            conn.close()
+        if row is None:
+            return None
+        value = row["last_turn_at"]
+        return str(value) if value else None
+
+    def _should_rotate(self, scope: str) -> bool:
+        """True when this homework scope has been idle past the rotation cap.
+
+        GO-22 section 3.7: homework only. A curriculum week is bounded by the
+        week itself and `curriculum:unresolved` is meant to be short-lived, so
+        rotating either would only hide the real problem.
+        """
+        if scope != _SCOPE_HOMEWORK:
+            return False
+        stamp = self._scope_last_turn_at(scope)
+        if not stamp:
+            return False
+        try:
+            seen = datetime.datetime.fromisoformat(stamp.replace("Z", "+00:00"))
+        except ValueError:
+            return False
+        if seen.tzinfo is None:
+            seen = seen.replace(tzinfo=datetime.timezone.utc)
+        age = datetime.datetime.now(datetime.timezone.utc) - seen
+        return age.total_seconds() > _HOMEWORK_IDLE_ROTATE_HOURS * 3600.0
+
+    def _touch_last_turn(self, scope: Optional[str]) -> None:
+        """Advance `last_turn_at` for the scope a finished turn used.
+
+        GO-22 section 3.6: a missing row is a no-op (nothing to advance), and a
+        failure here is logged only — a timestamp must never cost a turn.
+        """
+        if not scope:
+            return
+        conn = None
+        try:
+            conn = db.connect()
+            conn.execute(
+                "UPDATE student_chat_scope_map SET last_turn_at = ? "
+                "WHERE student_id = ? AND scope = ?",
+                (db._now_iso(), self.student_id, scope),
+            )
+            conn.commit()
+        except Exception:
+            logger.warning(
+                "ws_chat scope map last_turn_at update failed mask=%s",
+                self.student_mask,
+            )
+        finally:
+            if conn is not None:
+                conn.close()
+
+    def _scope_for_frame(self, raw: str) -> tuple:
+        """The scope this frame belongs to, decided once (GO-22 section 3.5).
+
+        Turn frames recompute from their own `dibi_mode`: the flag must equal
+        `curriculum` exactly — anything else (missing, empty, capitalised,
+        trailing space, unknown word) is homework, never a guess. A curriculum
+        turn whose week cannot be resolved gets the holding scope
+        `curriculum:unresolved`, never homework (section 3.1 rule 3).
+
+        Non-turn frames carry no mode of their own, so they inherit the scope
+        of this connection's last turn from memory only (section 3.8): sticky
+        state is never allowed to decide a *new* turn.
+        """
+        fallback = self._sticky_scope or _SCOPE_HOMEWORK
+        try:
+            frame = json.loads(raw)
+        except (TypeError, ValueError):
+            return (fallback, False)
+        if not isinstance(frame, dict) or frame.get("type") not in _TURN_FRAME_TYPES:
+            return (fallback, False)
+
+        if frame.get(_CURRICULUM_MODE_FLAG) == _CURRICULUM_MODE_VALUE:
+            # The same router that routes the persona answers here, from its
+            # one cached resolution: week 02 can never pair with a week 03 scope.
+            week = self._router.resolved_week()
+            if week is None:
+                scope = _SCOPE_CURRICULUM_UNRESOLVED
+            else:
+                scope = f"{_SCOPE_CURRICULUM_PREFIX}{week:02d}"
+        else:
+            scope = _SCOPE_HOMEWORK
+
+        rotated = self._should_rotate(scope)
+        self._sticky_scope = scope
+        return (scope, rotated)
+
+    def _invalidate_mapping(self, reason: str, scope: Optional[str] = None) -> None:
         """Drop this student's map row + audit (mask only, red-line 8).
 
         Fires when the engine rejects a turn because the routed session no
@@ -1090,10 +1337,20 @@ class _ChatRelay:
         """
         conn = db.connect()
         try:
-            conn.execute(
-                "DELETE FROM ws_chat_session_map WHERE student_id = ?",
-                (self.student_id,),
-            )
+            if scope is None:
+                conn.execute(
+                    "DELETE FROM student_chat_scope_map WHERE student_id = ?",
+                    (self.student_id,),
+                )
+            else:
+                # GO-22 section 3.5: a dead session is dead for *one* scope.
+                # Deleting the whole student would throw away the healthy
+                # homework conversation because a curriculum week expired.
+                conn.execute(
+                    "DELETE FROM student_chat_scope_map "
+                    "WHERE student_id = ? AND scope = ?",
+                    (self.student_id, scope),
+                )
             conn.commit()
         finally:
             conn.close()
@@ -1108,14 +1365,23 @@ class _ChatRelay:
             reason,
         )
 
-    def _restamp_session(self, raw: str) -> str:
+    def _restamp_session(
+        self, raw: str, scope: str = _SCOPE_HOMEWORK, *, force_new: bool = False
+    ) -> str:
         """P4: blanket session_id rewrite — never trust the client.
 
         Any client frame carrying a ``session_id`` field gets it replaced by
-        the relay's own mapping, or removed when no mapping exists yet so the
-        engine assigns a fresh session. Structural fix, not validation:
-        there is no "client got it right, let it through" path left for the
-        IDOR surface (new frame types included).
+        the relay's own mapping for *this frame's scope*, or removed when no
+        mapping exists yet so the engine assigns a fresh session. Structural
+        fix, not validation: there is no "client got it right, let it
+        through" path left for the IDOR surface (new frame types included).
+
+        GO-22 section 3.5 supplies the scope: the rewrite now answers per
+        conversation, so a curriculum turn can no longer be stamped with the
+        homework session (the incident). `force_new` is the homework idle
+        rotation (section 3.7): the stale session id is stripped exactly as if
+        none existed, so the engine really opens a new conversation instead of
+        being handed back the one we just decided to retire.
         """
         try:
             frame = json.loads(raw)
@@ -1123,7 +1389,7 @@ class _ChatRelay:
             return raw
         if not isinstance(frame, dict) or "session_id" not in frame:
             return raw
-        mapped = self._load_mapping()
+        mapped = None if force_new else self._load_mapping(scope)
         if mapped is None:
             frame.pop("session_id", None)
         else:
@@ -1164,9 +1430,17 @@ class _ChatRelay:
         # yields, and the timer fires first — closing the very socket the new
         # turn is about to use.
         self._cancel_recycle()
+        # GO-22 section 3.5: the scope is decided exactly once per frame, here,
+        # from the frame's own mode (turn frames) or from this connection's
+        # last scope (everything else). Every branch below reuses this one
+        # value, so a turn can never be restamped, saved and audited under
+        # three different scopes.
+        scope, rotated = self._scope_for_frame(raw)
         # P4: every client frame is session-restamped before anything else —
-        # turn frames and subscribe/cancel alike, blanket by field.
-        raw = self._restamp_session(raw)
+        # turn frames and subscribe/cancel alike, blanket by field. A rotating
+        # homework turn is restamped as if no session existed, so the engine
+        # opens the new conversation the rotation promised.
+        raw = self._restamp_session(raw, scope, force_new=rotated)
         frame = _parse_frame(raw)
         ftype = frame.get("type")
 
@@ -1231,7 +1505,17 @@ class _ChatRelay:
         # mirrors the engine's content+done shape so the frontend renders
         # it exactly like a real answer.
         if ftype in _TURN_FRAME_TYPES:
-            reply = _greeting_reply(_frame_text(frame), self.language)
+            # Amendment 5: a greeting answers in the language of the frame that
+            # carried the greeting — the conversation the child is actually in
+            # — not the language on their profile. A child whose profile says
+            # zh-cn but who is typing in an English curriculum conversation
+            # gets the English greeting; the wording itself is untouched.
+            greeting_language = (
+                _normalise_language(frame.get("language"))
+                if frame.get("language")
+                else self.language
+            )
+            reply = _greeting_reply(_frame_text(frame), greeting_language)
             if reply is not None:
                 if isinstance(mid, str) and mid:
                     # a greeting completes instantly: remember it as inactive
@@ -1248,7 +1532,7 @@ class _ChatRelay:
                     relay_audit.EVENT_GREETING_SHORT_CIRCUIT,
                     student_mask=self.student_mask,
                     detail=(
-                        f"lang={self.language}"
+                        f"lang={greeting_language}"
                         f" mode={_mode_word(frame.get(_CURRICULUM_MODE_FLAG))}"
                     ),
                 )
@@ -1256,7 +1540,7 @@ class _ChatRelay:
         self._router.reset_route()
         injected = _inject_persona(raw, self.persona, router=self._router)
         if _parse_frame(injected).get("type") in _TURN_FRAME_TYPES:
-            await self._start_turn(injected)
+            await self._start_turn(injected, scope=scope, rotated=rotated)
         if not await self._send_upstream(injected):
             logger.warning("ws_chat relay could not forward a client frame")
 
@@ -1408,7 +1692,9 @@ class _ChatRelay:
             payload["text"] = text
         return json.dumps(payload, ensure_ascii=False)
 
-    async def _start_turn(self, raw: str) -> None:
+    async def _start_turn(
+        self, raw: str, *, scope: str = _SCOPE_HOMEWORK, rotated: bool = False
+    ) -> None:
         if self._turn is not None:
             # client opened a new turn while the previous one never finished
             await self._reap_turn("superseded_by_new_turn")
@@ -1419,6 +1705,8 @@ class _ChatRelay:
             raw_frame=raw,
             language=self.language,
             student_mask=self.student_mask,
+            scope=scope,
+            rotated=rotated,
         )
         self._turn = turn
         # 案 1: a turn is open again — the recycle clock must not be running.
@@ -1428,6 +1716,14 @@ class _ChatRelay:
         self._cancel_recycle()
         frame_type = _parse_frame(raw).get("type")
         route = self._router.last_route or {}
+        # GO-22 section 3.9: the audit row reports what this turn *actually*
+        # used — the persona slug the router settled on and the language the
+        # relay forwarded upstream (which the curriculum path may have forced
+        # to `en`), captured now so a later frame cannot rewrite history.
+        turn.persona = route.get("slug") or self.persona or None
+        forwarded_language = _parse_frame(raw).get("language")
+        if forwarded_language:
+            turn.frame_language = _normalise_language(forwarded_language)
         relay_audit.record(
             relay_audit.EVENT_TURN_START,
             student_mask=self.student_mask,
@@ -1534,7 +1830,17 @@ class _ChatRelay:
         if frame.get("type") == "session":
             sid = _frame_session_id(frame)
             if sid:
-                self._save_mapping(sid)
+                # GO-22 section 3.5/3.7: recorded under the scope this turn was
+                # opened with — never re-derived here, or a turn that began as
+                # homework could file its session under a curriculum week.
+                # `rotate` makes the stale homework row go inside the same
+                # transaction that stores its replacement.
+                scope = turn.scope if turn is not None else self._sticky_scope
+                self._save_mapping(
+                    sid,
+                    scope or _SCOPE_HOMEWORK,
+                    rotate=bool(turn is not None and turn.rotated),
+                )
 
         if turn is not None:
             self._note_turn_metadata(turn, frame)
@@ -1669,7 +1975,12 @@ class _ChatRelay:
                     # P4 self-heal: the routed session is dead — drop the map
                     # row so the next turn opens a fresh engine session
                     # instead of hitting the same wall (boss condition 2).
-                    self._invalidate_mapping("engine_rejected_session")
+                    # GO-22: only *this* turn's scope dies with it; the other
+                    # conversation of the same child is still healthy.
+                    self._invalidate_mapping(
+                        "engine_rejected_session",
+                        turn.scope if turn is not None else None,
+                    )
                 provider = _error_code_of(frame) or relay_audit.ERR_UPSTREAM_ERROR
                 await self._midstream_error(
                     turn,
@@ -2024,8 +2335,24 @@ class _ChatRelay:
             attempt=turn.attempt or None,
             final_status=status,
             upstream_error=upstream_error,
-            detail=detail,
+            detail=_turn_end_detail(turn, detail),
         )
+        # GO-22 section 3.6: `last_turn_at` marks "this scope was active", so an
+        # open homework conversation is never mistaken for an idle one and
+        # rotated away. Only a turn the engine actually finished counts: an
+        # aborted turn (teardown, closing tab, the self-heal's supersede) and a
+        # refused one ("Session already has an active turn") write nothing here
+        # — G-02 red line 1, that path re-sends a frame, it never sweeps state.
+        # Best-effort either way: a missing row (nothing saved yet), a busy
+        # writer, or a test double without the writer must not fail a turn that
+        # has already finished.
+        if status == relay_audit.STATUS_COMPLETED:
+            try:
+                self._touch_last_turn(turn.scope)
+            except Exception:  # noqa: BLE001 - bookkeeping never fails a turn
+                logger.warning(
+                    "ws_chat last_turn_at touch failed mask=%s", self.student_mask
+                )
         # PR-C item 4/5: this message_id's turn is no longer in flight — a
         # later duplicate is answered dup-ack + completed.
         if turn.message_id:

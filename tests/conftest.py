@@ -54,6 +54,25 @@ def _isolate_audit_log_sink(tmp_path_factory: pytest.TempPathFactory):
         os.environ["DREAMER_AUDIT_LOG_PATH"] = previous_env
 
 
+# ── WS chat sticky-scope isolation (GO-22 Part B) ─────
+
+@pytest.fixture(autouse=True)
+def _clear_ws_chat_sticky_scope():
+    """Clear ``auth.ws_chat._STICKY_SCOPE`` before and after every test.
+
+    The sticky last-scope map is module-level state keyed by student id, written
+    whenever a turn frame is classified, so a later test that reuses the same
+    student id could inherit a leftover course scope from an earlier test in the
+    same process. Clearing it on both sides keeps the relay tests
+    order-independent.
+    """
+    import auth.ws_chat as ws_chat_mod
+
+    ws_chat_mod._STICKY_SCOPE.clear()
+    yield
+    ws_chat_mod._STICKY_SCOPE.clear()
+
+
 # ── Mock WS handler control ───────────────────────────
 
 class MockWSController:

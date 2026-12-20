@@ -51,30 +51,30 @@ personas/
 
 | 檔 | bytes | sha256 |
 |---|---|---|
-| `personas/dibi-curriculum-p1-p3-wk01/PERSONA.md` | 11181 | `c79152909483bbc610d0ab9ccb8f6930c1d0c146d2d30dd6aa59aa44768b8ded` |
-| `personas/dibi-curriculum-p1-p3-wk02/PERSONA.md` | 11357 | `6600b53d7d64e69c2f308f471cc2393b4878e98732a0856a6c7e82ee6d9f9925` |
-| `personas/dibi-curriculum-p1-p3-wk03/PERSONA.md` | 11465 | `4e8e7f7522d9bbf9061797a9e1fb82c34e20bdd2b6b892cfa61996d342e58037` |
-| `personas/dibi-curriculum-p1-p3-wk04/PERSONA.md` | 11377 | `bd8575984032ba03d4cd2a4f2d0506cf39ef3df2079b8e2660bd8f9080197855` |
-| `personas/dibi-curriculum-p1-p3-wk05/PERSONA.md` | 11520 | `0a247d8f3a056a15c2a376c8232754dc5dedda4573c9c4e0dc3419fa4e735d4d` |
-| `personas/dibi-curriculum-p1-p3-wk06/PERSONA.md` | 11679 | `67748ec14580bfaa9eb0eecacb12a33ecfd94ab777fadda5f3b567c74fa840b9` |
-| `personas/dibi-curriculum-p1-p3-wk07/PERSONA.md` | 12120 | `38035091ef6be38c42bf57dce49630d8e2fb1bdc70bc69dfb36384ab792a9d00` |
-| `personas/dibi-curriculum-p1-p3-wk08/PERSONA.md` | 11789 | `2a6e9a9cf2d9de3be4cd6781a07a5b09afbc25fe48aad2fd39b9dd52d66b3277` |
-| `personas/dibi-curriculum-p4-p6-wk01/PERSONA.md` | 10845 | `b7970c83405acc59580b40a7362a7e4d4c00ba45e00a26fd852799de2a37054b` |
-| `personas/dibi-curriculum-p4-p6-wk02/PERSONA.md` | 10810 | `23b36a304eafc845bb5a89209c36d3760710a54ea016613370a10b3acf616ee5` |
-| `personas/dibi-curriculum-p4-p6-wk03/PERSONA.md` | 11057 | `cd23bd5306e8c0135650b20705744102cf23f31b82dabd4e72566a9244da5c33` |
-| `personas/dibi-curriculum-p4-p6-wk04/PERSONA.md` | 10873 | `7dd603179cda4c4bcb58089bc350df758196d6bf33fbbb510b986557a4f6c331` |
-| `personas/dibi-curriculum-p4-p6-wk05/PERSONA.md` | 10609 | `486aa72f163d5af8c740459d0431f8ee6e9afbae2b6a10d7259b2d4fe79b575d` |
-| `personas/dibi-curriculum-p4-p6-wk06/PERSONA.md` | 10948 | `17966cdfcc4241fbce27c9089066eeb7cd6e9c07e78cf1c369f731a28eee67a7` |
-| `personas/dibi-curriculum-p4-p6-wk07/PERSONA.md` | 11067 | `6b1761bca7e0d8ee204bc79e923a1b30d8e09d4ab354308c3e8b3c80b1b7f487` |
-| `personas/dibi-curriculum-p4-p6-wk08/PERSONA.md` | 11271 | `68e36040dba3c81a8aa23c7c4931a62fe3534228c91443ff0daecb7d0c96c941` |
-| `personas/dibi-curriculum-s1-s3-wk01/PERSONA.md` | 10663 | `d9258ef011812cfe2c11785fe5cbd29d420da24784e44745aeb883374eda4d97` |
-| `personas/dibi-curriculum-s1-s3-wk02/PERSONA.md` | 10628 | `8ffbba5c5b0c2700cd00da53a61d7faeef55ef50d11d007c6abdbe7bdb66bd35` |
-| `personas/dibi-curriculum-s1-s3-wk03/PERSONA.md` | 10875 | `e9509fad387947a4db7ed0a53ce4979d2d6dd99e23f39cd0b721be2afd270253` |
-| `personas/dibi-curriculum-s1-s3-wk04/PERSONA.md` | 10691 | `827995ab87c6bf65de3c52d17ceee4b962072780acbaca04f2452c61d45d2d45` |
-| `personas/dibi-curriculum-s1-s3-wk05/PERSONA.md` | 10427 | `df028f9ee27db51981652c5609cd8112f2c15a455ff3fc1da9b80d73c0a33ab5` |
-| `personas/dibi-curriculum-s1-s3-wk06/PERSONA.md` | 10766 | `b5c6cd46953bc88bbf7c288567df630a7f03a03076cc2e0b7903844b6e21a902` |
-| `personas/dibi-curriculum-s1-s3-wk07/PERSONA.md` | 10885 | `3e72ade6ec2905a4d3dd3e0bf5116bd77b7304d91c6d7f26b8dfc6ecb205dcb7` |
-| `personas/dibi-curriculum-s1-s3-wk08/PERSONA.md` | 11089 | `404894f538663c5684235b753460b2159a1c22407a6a356842c7d7df47c64e4f` |
+| `personas/dibi-curriculum-p1-p3-wk01/PERSONA.md` | 11449 | `a0a44a3007a7eec1c190d04494045a605c3f37cb531c679aa2c301d1f6f67450` |
+| `personas/dibi-curriculum-p1-p3-wk02/PERSONA.md` | 11625 | `b72b3c88fec8345b5d239773ed00f963bcb5784a03f2aa70afd8b6603bfb19fd` |
+| `personas/dibi-curriculum-p1-p3-wk03/PERSONA.md` | 11733 | `b6ec74829d63ad27a7e459d5a3965f3459fa79a4d080115f34b845f95940e7de` |
+| `personas/dibi-curriculum-p1-p3-wk04/PERSONA.md` | 11645 | `e5303b0418dd0111f03267f05203e2393055f34fd572919a4ae0c76365470ca4` |
+| `personas/dibi-curriculum-p1-p3-wk05/PERSONA.md` | 11788 | `f1ab4016ff2c9146d59a144c3b9e29feea310b73e0e3eecf6ba6641dc712f912` |
+| `personas/dibi-curriculum-p1-p3-wk06/PERSONA.md` | 11947 | `3aa1e436053b23947e6e7935a2bbd27da3ffafed46fba3fbfa190ca0af9da1c4` |
+| `personas/dibi-curriculum-p1-p3-wk07/PERSONA.md` | 12388 | `c1bd54ec333d2aacd3156dca6668d271eac477d76275a4dae8107caf39bd641c` |
+| `personas/dibi-curriculum-p1-p3-wk08/PERSONA.md` | 12057 | `83f092a6823dcc2b2a1d4400f990aa2f3472989190a41f0386f9d767da73d789` |
+| `personas/dibi-curriculum-p4-p6-wk01/PERSONA.md` | 11113 | `f17d43b3b54a24f3a0fab6bafa95b34731e71b254410ec854f5acdc59621ad53` |
+| `personas/dibi-curriculum-p4-p6-wk02/PERSONA.md` | 11078 | `62eec8401c186a07145486917c8ff8f87b1d9cd070f50fce67db819c89c2b7e5` |
+| `personas/dibi-curriculum-p4-p6-wk03/PERSONA.md` | 11325 | `ddbfffca8e4d445777407fddf6e90f3eac80516fed7f08c80b55a9ecaab9d0a4` |
+| `personas/dibi-curriculum-p4-p6-wk04/PERSONA.md` | 11141 | `4b67e9db19b4f289fad788e6f9bc3fb9bc674b68a9bc9511a6c42e1867d7a6cd` |
+| `personas/dibi-curriculum-p4-p6-wk05/PERSONA.md` | 10877 | `c083a70bdae78642f2051637b4247ef1bd629ac435483a2740136b0730f41076` |
+| `personas/dibi-curriculum-p4-p6-wk06/PERSONA.md` | 11216 | `8389c337e10d2dc5247c5c878179fd2137c286b73c4c3506a99ee0be30fbcfcb` |
+| `personas/dibi-curriculum-p4-p6-wk07/PERSONA.md` | 11335 | `a1ba1edc1c74157dfae4fccb1cd2ec31918aa36ac8e1163527ee5f2282f902af` |
+| `personas/dibi-curriculum-p4-p6-wk08/PERSONA.md` | 11539 | `4818ca5a34032f381f0d43d7aec78fed275633234a192b673034fb11fff9c189` |
+| `personas/dibi-curriculum-s1-s3-wk01/PERSONA.md` | 10931 | `8d436d2ca880076cfe9b1c6cdda889e2f6207cb2c641e44423bb27d65fcff90a` |
+| `personas/dibi-curriculum-s1-s3-wk02/PERSONA.md` | 10896 | `1127487bff90fb10067bfdf044c8f29618bd1405a74443b9b61fb3fe19a734af` |
+| `personas/dibi-curriculum-s1-s3-wk03/PERSONA.md` | 11143 | `55524390c4ccf42355d37edb6d6fa0cd23989789af82a932fa1b109997bd8f5a` |
+| `personas/dibi-curriculum-s1-s3-wk04/PERSONA.md` | 10959 | `37c2fef6e3f56f58f74b8b7cc3c958e71a0eca9784a3860f6d69a5c51490ba55` |
+| `personas/dibi-curriculum-s1-s3-wk05/PERSONA.md` | 10695 | `835a5999d6f97919f752f78ce6c5782d4bb15d730ae55d85c521c49098f9c5c7` |
+| `personas/dibi-curriculum-s1-s3-wk06/PERSONA.md` | 11034 | `3e6a1cc91f6aeeb8760c754ebc492e5235c204891a36a502d6fe263b360c7a80` |
+| `personas/dibi-curriculum-s1-s3-wk07/PERSONA.md` | 11153 | `4a4c0fa5bdbcf03876f3b6bcba0b445c011a0af52eb38ac7fc5eb69ff14ebcde` |
+| `personas/dibi-curriculum-s1-s3-wk08/PERSONA.md` | 11357 | `88283e088a4bb7b425d3eaad069b9fedde5f433bf3ff9d7d5a92bec79ca1b698` |
 | `docs/pr-d-c1/中文參考版.md` | 23493 | `d30bfb66a0dce588571fcb8cf806ba92de29387b774235f9efc9092d184f672b` |
 
 ---

@@ -116,6 +116,16 @@ _RESIDUAL_RUNNING_TURN_IDS = (
 )
 
 
+def _turn_end_detail(row) -> dict:
+    """GO-22 §3.9: `turn_end` detail is bounded JSON, not a bare reason word.
+
+    The row carries what the turn ran as (scope / persona / language /
+    rotated) plus the optional `reason` that ended it, so a case that only
+    cares *why* the turn ended reads `["reason"]`.
+    """
+    return json.loads(row["detail"])
+
+
 # ---------------------------------------------------------------------------
 # Fixtures & builders (same pattern as test_ws_chat_handshake.py)
 # ---------------------------------------------------------------------------
@@ -431,7 +441,7 @@ async def test_db1_tool_call_reaches_the_child_as_the_frontend_contract(
     )
     # the child left mid-wait: the turn is reaped as a client close, not killed
     assert await _wait_for(lambda: bool(_audit(event="turn_end")))
-    assert _audit(event="turn_end")[0]["detail"] == "client_closed"
+    assert _turn_end_detail(_audit(event="turn_end")[0])["reason"] == "client_closed"
 
 
 # ---------------------------------------------------------------------------
@@ -470,7 +480,7 @@ async def test_db1_parked_turn_survives_the_idle_watchdog(
     assert _audit(event="clarify_timeout") == []
     # the turn was still open when the child left, so it was reaped, not killed
     assert await _wait_for(lambda: bool(_audit(event="turn_end")))
-    assert _audit(event="turn_end")[0]["detail"] == "client_closed"
+    assert _turn_end_detail(_audit(event="turn_end")[0])["reason"] == "client_closed"
 
 
 # ---------------------------------------------------------------------------
@@ -1658,7 +1668,7 @@ async def test_pr3_t07a_client_closed_cancels_the_held_turn(
 
     assert await _wait_for(lambda: bool(_audit(event="turn_end")))
     end = _audit(event="turn_end")[0]
-    assert end["detail"] == "client_closed"
+    assert _turn_end_detail(end)["reason"] == "client_closed"
     assert end["final_status"] == "aborted"
 
     # a frame written as the relay is tearing down is only picked up by the
@@ -1702,7 +1712,7 @@ async def test_pr3_t07a_superseded_turn_is_cancelled_before_the_new_one(
     assert p3_upstream.connections == 1
 
     ends = _audit(event="turn_end")
-    assert [e["detail"] for e in ends] == ["superseded_by_new_turn"]
+    assert [_turn_end_detail(e)["reason"] for e in ends] == ["superseded_by_new_turn"]
     assert ends[0]["final_status"] == "aborted"
     assert _audit(event="cancel_sent")[0]["turn_id"] == _TURN_ID
     await ws.close()
@@ -1736,7 +1746,7 @@ async def test_pr3_t07_reverse_a_streaming_teardown_cancels_nothing(
 
     assert await _wait_for(lambda: bool(_audit(event="turn_end")))
     end = _audit(event="turn_end")[0]
-    assert end["detail"] == "client_closed"
+    assert _turn_end_detail(end)["reason"] == "client_closed"
     assert end["final_status"] == "aborted"
     await asyncio.sleep(0.2)  # let any stray frame land before asserting none
     assert _cancel_frames(p3_upstream) == []
@@ -1761,7 +1771,7 @@ async def test_pr3_t07a_teardown_reap_shares_the_gate(client):
     assert rows[0]["turn_id"] == _TURN_ID
     assert rows[0]["detail"] == "ok=True"
     end = _audit(event="turn_end")[0]
-    assert end["detail"] == "relay_teardown"
+    assert _turn_end_detail(end)["reason"] == "relay_teardown"
     assert end["final_status"] == "aborted"
 
 

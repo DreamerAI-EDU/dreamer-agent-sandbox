@@ -20,6 +20,29 @@ from typing import Any, Optional
 
 _SCHEMA_SQL_PATH = Path(__file__).resolve().parent.parent / "migrations" / "phase8_auth.sql"
 
+# GO-22 chat scope separation. Canonical DDL lives in
+# migrations/phase9_chat_scope_map.sql; this constant is what
+# apply_chat_scope_map_migration() runs, and _DDL carries the same definition
+# so a fresh DB never needs the helper. All IF NOT EXISTS: double-run safe.
+_CHAT_SCOPE_MAP_DDL = """\
+CREATE TABLE IF NOT EXISTS student_chat_scope_map (
+    student_id     TEXT NOT NULL,
+    scope          TEXT NOT NULL,            -- homework | curriculum:wkNN | curriculum:unresolved
+    engine_session TEXT NOT NULL,            -- DeepTutor unified_xxx
+    created_at     TEXT NOT NULL,            -- ISO-8601 UTC, when this scope was first seen
+    updated_at     TEXT NOT NULL,            -- last engine-session change
+    last_turn_at   TEXT NOT NULL,            -- last turn end for this scope (idle rotation input)
+    PRIMARY KEY (student_id, scope),
+    FOREIGN KEY (student_id) REFERENCES students(id)
+);
+
+CREATE INDEX IF NOT EXISTS idx_chat_scope_map_updated
+    ON student_chat_scope_map(updated_at);
+
+CREATE INDEX IF NOT EXISTS idx_chat_scope_map_last_turn
+    ON student_chat_scope_map(last_turn_at);
+"""
+
 # PR-1 parent reports (design book v1.1 §3, boss sign-off 2026-10-15). Canonical
 # DDL lives in migrations/phase8_parent_reports.sql; mirrored here (pairing-test
 # convention) so ensure_schema() creates parent_reports on any DB, old or fresh.
@@ -402,6 +425,30 @@ CREATE TABLE IF NOT EXISTS ws_chat_session_map (
 
 CREATE INDEX IF NOT EXISTS idx_ws_session_map_updated
     ON ws_chat_session_map(updated_at);
+
+-- GO-22 (chat scope separation): per-(student, scope) engine session map.
+-- Canonical DDL lives in migrations/phase9_chat_scope_map.sql. Additive and
+-- brand-new, carried by _DDL so ensure_schema() creates it on any DB, old or
+-- fresh — no ALTER, so the deploy window needs no extra step. Composite PK:
+-- one homework conversation and one conversation per curriculum week coexist
+-- instead of overwriting each other. FK clause copied verbatim from the table
+-- above (verified against production 2026-12-18).
+CREATE TABLE IF NOT EXISTS student_chat_scope_map (
+    student_id     TEXT NOT NULL,
+    scope          TEXT NOT NULL,            -- homework | curriculum:wkNN | curriculum:unresolved
+    engine_session TEXT NOT NULL,            -- DeepTutor unified_xxx
+    created_at     TEXT NOT NULL,            -- ISO-8601 UTC, when this scope was first seen
+    updated_at     TEXT NOT NULL,            -- last engine-session change
+    last_turn_at   TEXT NOT NULL,            -- last turn end for this scope (idle rotation input)
+    PRIMARY KEY (student_id, scope),
+    FOREIGN KEY (student_id) REFERENCES students(id)
+);
+
+CREATE INDEX IF NOT EXISTS idx_chat_scope_map_updated
+    ON student_chat_scope_map(updated_at);
+
+CREATE INDEX IF NOT EXISTS idx_chat_scope_map_last_turn
+    ON student_chat_scope_map(last_turn_at);
 
 -- c1-13b Phase 1 voice usage meters (boss 實施令 2026-10-04). Canonical DDL
 -- lives in migrations/phase9_voice_stt.sql. Additive and brand-new, carried by
@@ -1016,5 +1063,25 @@ def consume_password_reset_token(
         )
         conn.commit()
         return row
+    finally:
+        conn.close()
+
+
+def apply_chat_scope_map_migration() -> None:
+    """Idempotently apply migrations/phase9_chat_scope_map.sql (GO-22).
+
+    New table only — no ALTER, no backfill, nothing read from the old
+    ws_chat_session_map. Every statement is IF NOT EXISTS, so running it twice
+    is a no-op and running it zero times is covered by ensure_schema(), whose
+    _DDL carries the same definition (pairing-test convention).
+
+    Runbook (GO-25, production): ``python -c "from auth.db import
+    apply_chat_scope_map_migration as m; m()"`` followed by sqlite_master and
+    PRAGMA table_info checks.
+    """
+    conn = connect()
+    try:
+        conn.executescript(_CHAT_SCOPE_MAP_DDL)
+        conn.commit()
     finally:
         conn.close()

@@ -58,6 +58,16 @@ def _now_iso() -> str:
     )
 
 
+def _turn_end_detail(row) -> dict:
+    """GO-22 §3.9: `turn_end` detail is bounded JSON, not a bare reason word.
+
+    The row answers what the turn actually ran as (scope / persona / language /
+    rotated) plus the optional `reason` that ended it, so every assertion about
+    *why* a turn ended reads `["reason"]` instead of comparing the whole field.
+    """
+    return json.loads(row["detail"])
+
+
 def _future_iso(**delta: int) -> str:
     import datetime
 
@@ -1283,7 +1293,8 @@ async def test_p3_client_disconnect_reaps_the_open_turn(
     )
     assert reaped
     end = _audit(event="turn_end")[0]
-    assert end["detail"] == "client_closed"
+    assert _turn_end_detail(end)["reason"] == "client_closed"
+    assert _turn_end_detail(end)["scope"] == "homework"
     assert end["session_id"] == "unified_p3_reap"
 
 
@@ -1620,19 +1631,27 @@ async def test_ka1_recycle_never_fires_while_a_turn_is_open(
 
 
 # ---------------------------------------------------------------------------
-# P4 — session map schema + upsert semantics (boss conditions 1 & 4)
+# P4 — scope map schema + upsert semantics (GO-22 §4.2 rewrite)
+#
+# Before GO-22 the map was one row per student (`ws_chat_session_map`), so a
+# curriculum turn and a homework turn shared — and overwrote — one engine
+# session. The map is now keyed by (student_id, scope); these four cases keep
+# their P4 intent (schema parity, atomic upsert, blanket session rewrite,
+# dead-session self-heal) against the new table.
 # ---------------------------------------------------------------------------
 
 _P4_MIGRATION_SQL = os.path.join(
-    REPO_ROOT, "migrations", "phase8g_ws_chat_session_map.sql"
+    REPO_ROOT, "migrations", "phase9_chat_scope_map.sql"
 )
 
 
-def test_p4_session_map_table_matches_migration(tmp_path, monkeypatch):
-    """Live schema (ensure_schema) must equal the phase8g migration (cond 4).
+def test_p4_scope_map_table_matches_migration(tmp_path, monkeypatch):
+    """Live schema (ensure_schema) must equal the phase9 migration (cond 4).
 
     Same standard as the phase8f audit pairing test: PRAGMA column list vs
-    the canonical SQL file, plus the declared index.
+    the canonical SQL file, plus the declared indexes and the foreign key
+    (GO-22 §3.3: copied verbatim from the old table, so the from/target
+    columns are asserted separately — A15).
     """
     monkeypatch.setenv("DREAMER_DB_PATH", str(tmp_path / "p4_map.db"))
     auth_db.ensure_schema()
@@ -1640,37 +1659,57 @@ def test_p4_session_map_table_matches_migration(tmp_path, monkeypatch):
     conn = sqlite3.connect(os.environ["DREAMER_DB_PATH"])
     try:
         live = [
-            r[1] for r in conn.execute("PRAGMA table_info(ws_chat_session_map)")
+            r[1] for r in conn.execute("PRAGMA table_info(student_chat_scope_map)")
         ]
         schema_sql = open(_P4_MIGRATION_SQL, encoding="utf-8").read()
-        assert live == _declared_columns(schema_sql, "ws_chat_session_map")
+        assert live == _declared_columns(schema_sql, "student_chat_scope_map")
+
+        # (student_id, scope) is the key: a student may hold one conversation
+        # per scope, which a single-column PK could not express
+        pk = [
+            r[1]
+            for r in sorted(
+                conn.execute("PRAGMA table_info(student_chat_scope_map)"),
+                key=lambda r: r[5],
+            )
+            if r[5]
+        ]
+        assert pk == ["student_id", "scope"]
 
         indexes = {
             r[0]
             for r in conn.execute(
                 "SELECT name FROM sqlite_master WHERE type='index'"
-                " AND name LIKE 'idx_ws_session_map%'"
+                " AND name LIKE 'idx_chat_scope_map%'"
             )
         }
-        assert indexes == {"idx_ws_session_map_updated"}
+        assert indexes == {
+            "idx_chat_scope_map_updated",
+            "idx_chat_scope_map_last_turn",
+        }
 
         # business table: the FK to students is declared in the migration
         fks = conn.execute(
-            "PRAGMA foreign_key_list(ws_chat_session_map)"
+            "PRAGMA foreign_key_list(student_chat_scope_map)"
         ).fetchall()
         assert len(fks) == 1
-        assert fks[0][2] == "students" and fks[0][3] == "student_id"
+        assert fks[0][2] == "students"          # referenced table
+        assert fks[0][3] == "student_id"        # local column
+        assert fks[0][4] == "id"                # referenced column
     finally:
         conn.close()
 
 
-def test_p4_session_map_upsert_keeps_created_and_is_atomic(tmp_path, monkeypatch):
-    """INSERT ... ON CONFLICT is a real upsert: created kept, updated bumped.
+def test_p4_scope_map_upsert_keeps_created_and_is_atomic(tmp_path, monkeypatch):
+    """INSERT ... ON CONFLICT(student_id, scope) is a real upsert: created kept,
+    updated bumped, and another scope's row untouched.
 
     Boss condition 1 (mapping upsert visible in the PR + race guarantee):
     the upsert is a single atomic statement — SQLite serializes writers, so
-    two tabs opening fresh sessions cannot interleave; the last write wins
-    and the earlier engine session becomes an unreferenced orphan.
+    two tabs opening fresh sessions in the same scope cannot interleave; the
+    last write wins and the earlier engine session becomes an unreferenced
+    orphan. GO-22 A6 adds the other half: a write in one scope must leave the
+    neighbouring scope's conversation alone.
     """
     monkeypatch.setenv("DREAMER_DB_PATH", str(tmp_path / "p4_map2.db"))
     auth_db.ensure_schema()
@@ -1686,33 +1725,60 @@ def test_p4_session_map_upsert_keeps_created_and_is_atomic(tmp_path, monkeypatch
         conn.commit()
         now = _now_iso()
         conn.execute(
-            "INSERT INTO ws_chat_session_map "
-            "(student_id, engine_session, created_at, updated_at) "
-            "VALUES ('stu_abcdefgh12345678', 'unified_first', ?, ?)",
-            (now, now),
+            "INSERT INTO student_chat_scope_map "
+            "(student_id, scope, engine_session, created_at, updated_at, "
+            "last_turn_at) "
+            "VALUES ('stu_abcdefgh12345678', 'homework', 'unified_first', "
+            "?, ?, ?)",
+            (now, now, now),
+        )
+        conn.execute(
+            "INSERT INTO student_chat_scope_map "
+            "(student_id, scope, engine_session, created_at, updated_at, "
+            "last_turn_at) "
+            "VALUES ('stu_abcdefgh12345678', 'curriculum:wk03', "
+            "'unified_wk03', ?, ?, ?)",
+            (now, now, now),
         )
         conn.commit()
 
         later = _now_iso()
         conn.execute(
-            "INSERT INTO ws_chat_session_map "
-            "(student_id, engine_session, created_at, updated_at) "
-            "VALUES ('stu_abcdefgh12345678', 'unified_second', ?, ?) "
-            "ON CONFLICT(student_id) DO UPDATE SET "
+            "INSERT INTO student_chat_scope_map "
+            "(student_id, scope, engine_session, created_at, updated_at, "
+            "last_turn_at) "
+            "VALUES ('stu_abcdefgh12345678', 'homework', 'unified_second', "
+            "?, ?, ?) "
+            "ON CONFLICT(student_id, scope) DO UPDATE SET "
             "engine_session = excluded.engine_session, "
             "updated_at = excluded.updated_at",
-            (later, later),
+            (later, later, later),
         )
         conn.commit()
 
         row = conn.execute(
             "SELECT engine_session, created_at, updated_at "
-            "FROM ws_chat_session_map WHERE student_id = ?",
+            "FROM student_chat_scope_map "
+            "WHERE student_id = ? AND scope = 'homework'",
             ("stu_abcdefgh12345678",),
         ).fetchone()
         assert row["engine_session"] == "unified_second"
         assert row["created_at"] == now        # first write kept
         assert row["updated_at"] == later      # second write bumped
+
+        week = conn.execute(
+            "SELECT engine_session FROM student_chat_scope_map "
+            "WHERE student_id = ? AND scope = 'curriculum:wk03'",
+            ("stu_abcdefgh12345678",),
+        ).fetchone()
+        assert week["engine_session"] == "unified_wk03"   # A6: untouched
+        assert (
+            conn.execute(
+                "SELECT COUNT(*) FROM student_chat_scope_map WHERE student_id = ?",
+                ("stu_abcdefgh12345678",),
+            ).fetchone()[0]
+            == 2
+        )
     finally:
         conn.close()
 
@@ -1799,7 +1865,8 @@ async def test_p4_session_frame_upserts_map_and_client_session_is_rewritten(
     assert events[0]["session_id"] == "unified_p4_001"
 
     row = auth_db.connect().execute(
-        "SELECT engine_session FROM ws_chat_session_map WHERE student_id = ?",
+        "SELECT engine_session FROM student_chat_scope_map "
+        "WHERE student_id = ? AND scope = 'homework'",
         (student_id,),
     ).fetchone()
     assert row is not None and row["engine_session"] == "unified_p4_001"
@@ -1880,6 +1947,10 @@ async def test_p4_dead_session_invalidates_map_and_audits_mask_only(
     The audit event is mask-only (red-line 8) and is exactly what makes a
     "Dibi 唔記得昨日嘅嘢" complaint diagnosable as map failure vs engine issue.
     The next turn then opens a fresh engine session (self-healing).
+
+    GO-22 §4.2 / A15: the eviction is scoped. A dead homework session must not
+    take the child's curriculum conversation down with it, so a second scope is
+    seeded and must survive.
     """
     session, student_id = _confirmed_trio()
     await _agree_chat(session, student_id)
@@ -1889,10 +1960,18 @@ async def test_p4_dead_session_invalidates_map_and_audits_mask_only(
     conn = auth_db.connect()
     try:
         conn.execute(
-            "INSERT INTO ws_chat_session_map "
-            "(student_id, engine_session, created_at, updated_at) "
-            "VALUES (?, ?, ?, ?)",
-            (student_id, "unified_p4_stale", now, now),
+            "INSERT INTO student_chat_scope_map "
+            "(student_id, scope, engine_session, created_at, updated_at, "
+            "last_turn_at) "
+            "VALUES (?, 'homework', ?, ?, ?, ?)",
+            (student_id, "unified_p4_stale", now, now, now),
+        )
+        conn.execute(
+            "INSERT INTO student_chat_scope_map "
+            "(student_id, scope, engine_session, created_at, updated_at, "
+            "last_turn_at) "
+            "VALUES (?, 'curriculum:wk03', 'unified_p4_wk03', ?, ?, ?)",
+            (student_id, now, now, now),
         )
         conn.commit()
     finally:
@@ -1917,16 +1996,133 @@ async def test_p4_dead_session_invalidates_map_and_audits_mask_only(
     # the stale row is gone: next turn carries no session_id and the engine
     # opens a fresh session instead of re-hitting the same wall
     row = auth_db.connect().execute(
-        "SELECT 1 FROM ws_chat_session_map WHERE student_id = ?",
+        "SELECT 1 FROM student_chat_scope_map "
+        "WHERE student_id = ? AND scope = 'homework'",
         (student_id,),
     ).fetchone()
     assert row is None
+
+    # ...and only that scope: the curriculum conversation is untouched
+    week = auth_db.connect().execute(
+        "SELECT engine_session FROM student_chat_scope_map "
+        "WHERE student_id = ? AND scope = 'curriculum:wk03'",
+        (student_id,),
+    ).fetchone()
+    assert week is not None and week["engine_session"] == "unified_p4_wk03"
 
     ev = _audit(event=relay_audit_mod.EVENT_SESSION_MAP_INVALIDATED)
     assert len(ev) == 1
     assert ev[0]["student_mask"] == student_id[:8]
     assert ev[0]["detail"] == "reason=engine_rejected_session"
     assert student_id not in json.dumps(dict(ev[0]))
+
+
+# GO-22 A5 — leaving the curriculum must hand the original conversation back
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.asyncio
+async def test_a5_curriculum_turn_does_not_steal_the_homework_session(
+    client, p3_upstream, monkeypatch
+):
+    """A5: homework → curriculum → homework keeps two live conversations.
+
+    The curriculum turn gets its own engine session under ``curriculum:wkNN``.
+    Coming back to homework must resume the session the child started with —
+    not the week's session, and not a fresh one — so a week of course chat can
+    never delete the ordinary chat the child was in the middle of. Before GO-22
+    one row per student meant the curriculum turn overwrote the homework row and
+    the homework conversation was lost.
+    """
+    session, student_id = _confirmed_trio()
+    await _agree_chat(session, student_id)
+    monkeypatch.setattr(
+        ws_chat_mod.curriculum_mod,
+        "student_week_badge",
+        lambda _sid: {
+            "state": "active",
+            "week_index": 3,
+            "total_weeks": 8,
+            "unit_title": "Unit",
+        },
+    )
+    monkeypatch.setenv(_RELAY_BACKOFF_ENV, "0.05,0.05")
+
+    issued = ["unified_a5_home", "unified_a5_wk03"]
+    state = {"n": 0}
+
+    async def script(ws, conn, idx):
+        frame = p3_upstream.frames[idx]["frame"]
+        # a resumed turn arrives carrying the relay's session_id; a fresh one
+        # arrives without any, and gets the next session the engine issues
+        sid = frame.get("session_id")
+        if not sid:
+            sid = issued[state["n"]]
+            state["n"] += 1
+        await ws.send_json({"type": "session", "session_id": sid})
+        await ws.send_json({"type": "content", "content": "好", "session_id": sid})
+        await ws.send_json(
+            {"type": "done", "turn_id": f"turn-a5-{state['n']}", "session_id": sid}
+        )
+
+    p3_upstream.on_message = script
+
+    ws = await _open_chat(client, session, student_id)
+
+    # the browser keeps exactly one session id in localStorage (GO-22 section 1),
+    # so every client frame carries the same value and the relay must re-scope it
+    client_sid = {"session_id": "unified_a5_home"}
+
+    # 1) ordinary homework turn opens (and maps) the child's own session
+    await ws.send_json(
+        {"type": "message", "capability": "chat", "message": "我想學數學", **client_sid}
+    )
+    await _collect(ws, 3)
+
+    # 2) a curriculum turn routes to its own scope
+    await ws.send_json(
+        {
+            "type": "message",
+            "capability": "chat",
+            "message": "今日课程",
+            "dibi_mode": "curriculum",
+            **client_sid,
+        }
+    )
+    await _collect(ws, 3)
+
+    # 3) back to ordinary chat
+    await ws.send_json(
+        {"type": "message", "capability": "chat", "message": "繼續傾", **client_sid}
+    )
+    await _collect(ws, 3)
+    await ws.close()
+
+    conn = auth_db.connect()
+    try:
+        rows = {
+            r["scope"]: r["engine_session"]
+            for r in conn.execute(
+                "SELECT scope, engine_session FROM student_chat_scope_map "
+                "WHERE student_id = ?",
+                (student_id,),
+            )
+        }
+    finally:
+        conn.close()
+    assert rows == {
+        "homework": "unified_a5_home",
+        "curriculum:wk03": "unified_a5_wk03",
+    }
+
+    assert len(p3_upstream.frames) == 3
+
+    # the curriculum turn was never handed the homework session (the incident)
+    assert "session_id" not in p3_upstream.frames[1]["frame"]
+
+    # the third upstream frame carries the homework session back, untouched
+    third = json.loads(p3_upstream.frames[2]["raw"])
+    assert third["session_id"] == "unified_a5_home"
 
 
 # P0 — student self-serve flow: kid_session opens ONLY their own chat

@@ -20,8 +20,18 @@ CURRICULUM_SLUGS = sorted(
     if p.is_dir() and p.name.startswith("dibi-curriculum-")
 )
 
-FORBIDDEN = ("last week", "welcome back")
+FORBIDDEN = ("last week", "welcome back", "last step shown in this chat")
 REQUIRED = "and do not say when anything happened"
+
+# The continue rule must point at the question still waiting for an answer, must not
+# move on when the student's message does not answer it, must re-ask it in one short
+# line without praise, and must not treat an earlier list of tasks as completed work.
+CONTINUE_PHRASES = (
+    "continue from the last question you asked that the student has not answered yet",
+    "do not move on and do not praise",
+    "ask that same question again in one short line",
+    "Tasks you listed earlier are not tasks the student did.",
+)
 
 
 def test_all_24_curriculum_personas_are_covered():
@@ -39,6 +49,9 @@ def test_curriculum_persona_makes_no_past_lesson_claims(slug):
         assert phrase not in lowered, f"{slug}: still contains {phrase!r}"
 
     assert REQUIRED in text, f"{slug}: missing {REQUIRED!r}"
+
+    for phrase in CONTINUE_PHRASES:
+        assert phrase in text, f"{slug}: missing {phrase!r}"
 
 
 @pytest.mark.parametrize("slug", CURRICULUM_SLUGS)
